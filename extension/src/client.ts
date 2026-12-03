@@ -31,7 +31,10 @@ export class CodeLensClient {
 
     async health(timeoutMs = 1500): Promise<HealthResponse | undefined> {
         try {
-            return await this.request<HealthResponse>('/health', {}, timeoutMs);
+            const health = await this.request<HealthResponse>('/health', {}, timeoutMs);
+            return health?.service === 'codelens' || (typeof health?.db === 'boolean' &&
+                typeof health.ollama === 'boolean' && typeof health.embed_model === 'string' &&
+                typeof health.vector_backend === 'string') ? health : undefined;
         } catch {
             return undefined;
         }
@@ -78,18 +81,23 @@ export class CodeLensClient {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) { break; }
-            buffer += decoder.decode(value, { stream: true });
-            // An event may arrive split across reads: only consume complete ones
-            let sep: number;
-            while ((sep = buffer.indexOf('\n\n')) !== -1) {
-                const raw = buffer.slice(0, sep);
-                buffer = buffer.slice(sep + 2);
-                const data = raw.split('\n').filter(l => l.startsWith('data: ')).map(l => l.slice(6)).join('\n');
-                if (data) { yield JSON.parse(data) as IndexEvent; }
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) { break; }
+                buffer += decoder.decode(value, { stream: true });
+                // An event may arrive split across reads: only consume complete ones
+                let sep: number;
+                while ((sep = buffer.indexOf('\n\n')) !== -1) {
+                    const raw = buffer.slice(0, sep);
+                    buffer = buffer.slice(sep + 2);
+                    const data = raw.split('\n').filter(l => l.startsWith('data: ')).map(l => l.slice(6)).join('\n');
+                    if (data) { yield JSON.parse(data) as IndexEvent; }
+                }
             }
+        } finally {
+            await reader.cancel().catch(() => undefined);
+            reader.releaseLock();
         }
     }
 }

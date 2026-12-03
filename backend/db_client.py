@@ -23,11 +23,11 @@ from typing import Any, Iterable, Iterator, Optional
 import numpy as np
 
 from backend.config import Settings
-from backend.text import index_terms
+from backend.text import index_terms, symbol_key
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 try:
     import sqlite_vec  # type: ignore
@@ -49,6 +49,10 @@ def _vec_supported() -> bool:
         conn.close()
 
 
+class VectorDimensionError(ValueError):
+    pass
+
+
 CHUNK_COLUMNS = ("id", "repo", "file_path", "symbol_name", "kind", "language",
                  "line_start", "line_end", "chunk_text", "content_hash")
 
@@ -56,7 +60,7 @@ CHUNK_COLUMNS = ("id", "repo", "file_path", "symbol_name", "kind", "language",
 class CodeLensDB:
     def __init__(self, path: Optional[str] = None, use_vec: Optional[bool] = None):
         self.path = path or Settings.DB_PATH
-        os.makedirs(self.path, exist_ok=True)
+        os.makedirs(self.path, mode=0o700, exist_ok=True)
         self.db_file = os.path.join(self.path, "codelens.db")
         self.use_vec = _vec_supported() if use_vec is None else (use_vec and _vec_supported())
         self._local = threading.local()
@@ -89,8 +93,8 @@ class CodeLensDB:
         """Serialised write transaction."""
         with self._write_lock:
             conn = self._conn()
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("BEGIN IMMEDIATE")
                 yield conn
                 conn.execute("COMMIT")
             except BaseException:
@@ -144,22 +148,38 @@ class CodeLensDB:
                 content_hash TEXT NOT NULL UNIQUE,
                 vector       BLOB NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_embeddings_repo ON embeddings(repo);
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                 symbol, terms, path, body, tokenize = 'unicode61 remove_diacritics 2'
             );
         """)
-        self._set_meta(conn, "schema_version", SCHEMA_VERSION)
+        with self._tx() as tx:
+            if "symbol_key" not in {r[1] for r in tx.execute("PRAGMA table_info(chunks)")}:
+                tx.execute("ALTER TABLE chunks ADD COLUMN symbol_key TEXT NOT NULL DEFAULT ''")
+                tx.execute("ALTER TABLE chunks ADD COLUMN short_symbol_key TEXT NOT NULL DEFAULT ''")
+                tx.create_function("symbol_key", 1, lambda name: symbol_key(name or ""))
+                tx.create_function("short_symbol_key", 1,
+                                   lambda name: symbol_key((name or "").rsplit(".", 1)[-1]))
+                try:
+                    tx.execute("UPDATE chunks SET symbol_key = symbol_key(symbol_name), "
+                               "short_symbol_key = short_symbol_key(symbol_name)")
+                finally:
+                    tx.create_function("symbol_key", 1, None)
+                    tx.create_function("short_symbol_key", 1, None)
+            tx.execute("CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON chunks(symbol_key, repo)")
+            tx.execute("CREATE INDEX IF NOT EXISTS idx_chunks_short_symbol ON chunks(short_symbol_key, repo)")
+            self._set_meta(tx, "schema_version", SCHEMA_VERSION)
 
         # A different embedding model makes every stored vector meaningless
-        stored_model = self._get_meta(conn, "embed_model")
-        if stored_model and stored_model != Settings.EMBED_MODEL:
-            logger.warning(f"Embedding model changed ({stored_model} -> {Settings.EMBED_MODEL}); "
-                           "dropping vectors, they will be recomputed on the next index")
-            conn.execute("DELETE FROM embeddings")
-            conn.execute("DELETE FROM meta WHERE key = 'embed_dim'")
-            conn.execute("DROP TABLE IF EXISTS vec_embeddings")
-        self._set_meta(conn, "embed_model", Settings.EMBED_MODEL)
-        conn.commit()
+        with self._tx() as tx:
+            stored_model = self._get_meta(tx, "embed_model")
+            if stored_model and stored_model != Settings.EMBED_MODEL:
+                logger.warning(f"Embedding model changed ({stored_model} -> {Settings.EMBED_MODEL}); "
+                               "dropping vectors, they will be recomputed on the next index")
+                tx.execute("DELETE FROM embeddings")
+                tx.execute("DELETE FROM meta WHERE key = 'embed_dim'")
+                self._set_meta(tx, "vec_dirty", "1")
+            self._set_meta(tx, "embed_model", Settings.EMBED_MODEL)
 
         if self.use_vec:
             self._sync_vec_index()
@@ -185,11 +205,14 @@ class CodeLensDB:
         Python that can't load extensions)."""
         conn = self._conn()
         dim = self._get_meta(conn, "embed_dim")
-        if not dim:
-            return
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name = 'vec_embeddings'").fetchone()
         dirty = self._get_meta(conn, "vec_dirty") == "1"
+        if not dim:
+            if has_table:
+                with self._tx() as tx:
+                    tx.execute("DROP TABLE IF EXISTS vec_embeddings")
+            return
         if has_table and not dirty:
             return
         logger.info("Building sqlite-vec index from stored vectors")
@@ -220,12 +243,15 @@ class CodeLensDB:
         with self._tx() as conn:
             self._delete_file_rows(conn, repo, path)
             for c in chunks:
+                symbol = c.get("symbol_name", "")
+                key = symbol_key(symbol)
                 cur = conn.execute(
                     "INSERT INTO chunks (repo, file_path, symbol_name, kind, language, "
-                    "line_start, line_end, chunk_text, content_hash) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (repo, path, c.get("symbol_name", ""), c.get("kind", "block"),
+                    "line_start, line_end, chunk_text, content_hash, symbol_key, short_symbol_key) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (repo, path, symbol, c.get("kind", "block"),
                      c.get("language", ""), c.get("line_start", 0), c.get("line_end", 0),
-                     c.get("chunk_text", ""), c["content_hash"]))
+                     c.get("chunk_text", ""), c["content_hash"], key, key.rsplit(".", 1)[-1]))
                 conn.execute(
                     "INSERT INTO chunks_fts (rowid, symbol, terms, path, body) VALUES (?,?,?,?,?)",
                     (cur.lastrowid, c.get("symbol_name", ""),
@@ -263,17 +289,19 @@ class CodeLensDB:
         rows = []
         for content_hash, vec in items:
             arr = np.asarray(vec, dtype=np.float32)
-            if arr.size == 0 or not np.any(arr):
+            if arr.ndim != 1 or not np.isfinite(arr).all() or not np.any(arr):
                 continue
             rows.append((content_hash, arr))
         if not rows:
             return
         dim = rows[0][1].size
+        if any(arr.size != dim for _, arr in rows):
+            raise VectorDimensionError("Ollama returned vectors with inconsistent dimensions")
         with self._tx() as conn:
             stored_dim = self._get_meta(conn, "embed_dim")
             if stored_dim and int(stored_dim) != dim:
-                raise ValueError(f"Embedding dimension changed ({stored_dim} -> {dim}); "
-                                 "clear the index and re-index")
+                raise VectorDimensionError(f"Embedding dimension changed ({stored_dim} -> {dim}); "
+                                           "use the original model or a fresh CodeLens database")
             if not stored_dim:
                 self._set_meta(conn, "embed_dim", str(dim))
             if self.use_vec:
@@ -306,6 +334,21 @@ class CodeLensDB:
     # Read path
     # ------------------------------------------------------------------
 
+    def has_embeddings(self, repo: Optional[str]) -> bool:
+        sql = "SELECT 1 FROM embeddings" + (" WHERE repo = ?" if repo else "") + " LIMIT 1"
+        return self._conn().execute(sql, (repo,) if repo else ()).fetchone() is not None
+
+    def exact_symbols(self, key: str, where: str, params: Iterable,
+                      repo: Optional[str], k: int) -> list[int]:
+        column = "symbol_key" if "." in key else "short_symbol_key"
+        repo_sql = " AND c.repo = ?" if repo else ""
+        # Long symbols have several chunks; reserve one slot per name in each file.
+        rows = self._conn().execute(
+            f"SELECT MIN(c.id) FROM chunks c WHERE c.{column} = ? AND ({where}){repo_sql} "
+            "GROUP BY c.repo, c.file_path, c.symbol_name ORDER BY c.file_path, MIN(c.line_start) LIMIT ?",
+            (key, *params, *((repo,) if repo else ()), k))
+        return [r[0] for r in rows]
+
     def vector_search(self, embedding: list[float], where: str = "1", params: Iterable = (),
                       repo: Optional[str] = None, k: int = 50) -> list[tuple[int, float]]:
         """
@@ -314,12 +357,15 @@ class CodeLensDB:
         """
         q = np.asarray(embedding, dtype=np.float32)
         norm = np.linalg.norm(q)
-        if q.size == 0 or norm == 0:
+        if q.ndim != 1 or not np.isfinite(norm) or norm == 0:
             return []
         q = q / norm
         params = tuple(params)
         filtered = where.strip() != "1"
         conn = self._conn()
+        dim = self._get_meta(conn, "embed_dim")
+        if dim and q.size != int(dim):
+            raise VectorDimensionError("Ollama query vector does not match the indexed model")
 
         if self.use_vec and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='vec_embeddings'").fetchone():
@@ -395,7 +441,7 @@ class CodeLensDB:
                 f"WHERE chunks_fts MATCH ? AND ({where}){repo_sql} ORDER BY rank LIMIT ?",
                 (match, *params, *((repo,) if repo else ()), k)).fetchall()
         except sqlite3.OperationalError as e:
-            logger.warning(f"Keyword search failed for {match!r}: {e}")
+            logger.warning("Keyword search failed: %s", e)
             return []
 
     def list_chunks(self, where: str = "1", params: Iterable = (), repo: Optional[str] = None,

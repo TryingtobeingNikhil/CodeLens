@@ -32,6 +32,8 @@ LEGACY_SIDECAR = "last_repo.json"
 
 _indexers: dict[str, Indexer] = {}
 _registry_lock = threading.Lock()
+_index_jobs: set[str] = set()
+_jobs_lock = threading.Lock()
 
 
 # ----------------------------------------------------------------------
@@ -87,7 +89,7 @@ def _resolve_repo(path: Optional[str]) -> Optional[str]:
 def _ollama_status() -> tuple[bool, bool, Optional[str]]:
     """(reachable, embed model pulled, error)"""
     try:
-        with urllib.request.urlopen(f"{Settings.OLLAMA_HOST}/api/tags", timeout=2) as resp:
+        with urllib.request.urlopen(f"{Settings.OLLAMA_HOST}/api/tags", timeout=0.5) as resp:
             models = {m.get("name", "") for m in json.load(resp).get("models", [])}
         pulled = any(m == Settings.EMBED_MODEL or m.startswith(Settings.EMBED_MODEL + ":")
                      for m in models)
@@ -132,7 +134,7 @@ async def local_only(request: Request, call_next):
     host = request.headers.get("host", "")
     host = host[:host.index("]") + 1] if host.startswith("[") and "]" in host else host.split(":")[0]
     origin = request.headers.get("origin")
-    if host not in _LOCAL_HOSTS or (origin and not origin.startswith("vscode-webview://")):
+    if host.lower() not in _LOCAL_HOSTS or origin is not None:
         return JSONResponse(status_code=403, content={"error": "Forbidden",
                                                       "detail": "CodeLens only accepts local requests"})
     return await call_next(request)
@@ -155,31 +157,55 @@ class ExplainRequest(BaseModel):
     file_path: str = ""
     symbol_name: str = ""
     language: str = ""
-    query: Optional[str] = None
+    query: Optional[str] = Field(None, max_length=4000)
     repo_path: Optional[str] = None
     top_k: int = Field(5, ge=1, le=20)
+    live: bool = False
+    keyword_only: bool = False
 
 
 class QueryRequest(BaseModel):
-    query: str
+    query: str = Field(max_length=4000)
     top_k: int = Field(8, ge=1, le=50)
     explain: bool = False
     repo_path: Optional[str] = None
     live: bool = False  # search-as-you-type: last word matched as a prefix
+    keyword_only: bool = False
 
 
 @app.post("/index")
 async def api_index(req: IndexRequest):
     repo = _resolve_repo(req.repo_path)
+    if repo is None:
+        raise HTTPException(status_code=400, detail="Provide a workspace directory")
     indexer = get_indexer(repo)
-    if indexer.indexing:
-        raise HTTPException(status_code=409, detail="This repo is already being indexed")
+    with _jobs_lock:
+        if repo in _index_jobs or indexer.indexing:
+            raise HTTPException(status_code=409, detail="This repo is already being indexed")
+        _index_jobs.add(repo)
 
-    q: asyncio.Queue = asyncio.Queue()
+    q: asyncio.Queue = asyncio.Queue(maxsize=128)
     loop = asyncio.get_running_loop()
+    disconnected = threading.Event()
+    last_progress = 0.0
 
     def send(event: Optional[dict]):
-        loop.call_soon_threadsafe(q.put_nowait, event)
+        nonlocal last_progress
+        if disconnected.is_set() or loop.is_closed():
+            return
+        if event and event["type"] == "progress":
+            now = time.monotonic()
+            if event["done"] != event["total"] and now - last_progress < 0.05:
+                return
+            last_progress = now
+        def enqueue():
+            if disconnected.is_set():
+                return
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(event)
+
+        loop.call_soon_threadsafe(enqueue)
 
     def worker():
         try:
@@ -187,21 +213,31 @@ async def api_index(req: IndexRequest):
             result = indexer.index(force=req.force_reindex, progress=send)
             save_repo(repo)
             indexer.start_watchdog()
-            send(result)
         except Exception as e:
             logger.exception("Indexing failed")
-            send({"type": "error", "message": str(e), "file": "system"})
+            result = {"type": "failed", "message": str(e)}
         finally:
-            send(None)
+            with _jobs_lock:
+                _index_jobs.discard(repo)
+        send(result)
+        send(None)
 
-    threading.Thread(target=worker, name=f"index:{os.path.basename(repo)}", daemon=True).start()
+    try:
+        threading.Thread(target=worker, name=f"index:{os.path.basename(repo)}", daemon=True).start()
+    except RuntimeError:
+        with _jobs_lock:
+            _index_jobs.discard(repo)
+        raise
 
     async def sse():
-        while True:
-            event = await q.get()
-            if event is None:
-                break
-            yield f"data: {json.dumps(event)}\n\n"
+        try:
+            while True:
+                event = await q.get()
+                if event is None:
+                    break
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            disconnected.set()
 
     return StreamingResponse(sse(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -234,9 +270,10 @@ async def api_query(req: QueryRequest, request: Request):
         raise HTTPException(status_code=400, detail="Query is empty")
     repo = _resolve_repo(req.repo_path)
 
-    data = await run_query(req.query, top_k=req.top_k, explain=req.explain, repo=repo, live=req.live)
-    data["total_indexed"] = get_db().count(repo)
-    logger.info(f"Query {req.query!r} -> {len(data['results'])} results in {data['query_ms']}ms")
+    data = await run_query(req.query, top_k=req.top_k, explain=req.explain, repo=repo,
+                           live=req.live, keyword_only=req.keyword_only)
+    data["total_indexed"] = await asyncio.to_thread(get_db().count, repo)
+    logger.info("Query returned %d results in %dms", len(data["results"]), data["query_ms"])
 
     if "curl" in request.headers.get("user-agent", "").lower() and \
             "application/json" not in request.headers.get("accept", ""):
@@ -255,7 +292,7 @@ async def api_explain(req: ExplainRequest):
                                            req.language, req.query)
         elif req.query and req.query.strip():
             repo = _resolve_repo(req.repo_path)
-            found = await asyncio.to_thread(search, req.query, repo, req.top_k)
+            found = await asyncio.to_thread(search, req.query, repo, req.top_k, req.live, req.keyword_only)
             if not found["results"]:
                 raise HTTPException(status_code=404, detail="No results to explain")
             text = await asyncio.to_thread(explain_results, req.query, found["results"])
@@ -277,7 +314,7 @@ async def api_suggestions(repo_path: Optional[str] = None):
 async def api_status(repo_path: Optional[str] = None):
     repo = _resolve_repo(repo_path)
     db = get_db()
-    stats = db.stats(repo)
+    stats = await asyncio.to_thread(db.stats, repo)
     repos = load_repos()
     indexer = _indexers.get(repo) if repo else None
     return {
@@ -287,7 +324,7 @@ async def api_status(repo_path: Optional[str] = None):
         "last_indexed": repos.get(repo, {}).get("last_indexed") if repo else None,
         "repos": sorted(repos),
         "embed_model": Settings.EMBED_MODEL,
-        "indexing": bool(indexer and indexer.indexing),
+        "indexing": repo in _index_jobs or bool(indexer and indexer.indexing),
         "watching": bool(indexer and indexer.observer) if repo
                     else any(i.observer for i in _indexers.values()),
         "last_result": indexer.last_result if indexer else None,
@@ -305,6 +342,7 @@ async def api_health():
     except Exception as e:
         db_ok, backend = False, str(e)
     return {
+        "service": "codelens",
         "ollama": ok,
         "embed_model": Settings.EMBED_MODEL,
         "embed_model_pulled": pulled,

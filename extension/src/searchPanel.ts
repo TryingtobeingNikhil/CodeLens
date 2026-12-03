@@ -3,16 +3,16 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { CodeLensClient } from './client';
-import type { ExplainRequest } from '../../shared/types';
+import type { ChunkResult, ExplainRequest, HealthResponse } from '../../shared/types';
 
 type WebviewMessage =
     | { type: 'ready' }
     | { type: 'query'; text: string; live: boolean; seq: number }
-    | { type: 'jumpTo'; file: string; line: number; lineEnd: number }
+    | { type: 'jumpTo'; seq: number; index: number }
     | { type: 'copy'; text: string }
     | { type: 'reindex'; force: boolean }
     | { type: 'explainSnippet'; reqId: string; code: string; file: string; symbol: string; language: string; query?: string }
-    | { type: 'explainResults'; reqId: string; query: string }
+    | { type: 'explainResults'; reqId: string; seq: number }
     | { type: 'openExternal'; url: string };
 
 /** Links the webview may open: setup docs only. */
@@ -31,6 +31,8 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
     private pendingExplain?: PendingExplain;
     private explainSeq = 0;
     private lastSuggestKey = '';
+    private statusSeq = 0;
+    private shown?: { seq: number; root: string; text: string; live: boolean; results: ChunkResult[] };
     private readonly flash = vscode.window.createTextEditorDecorationType({
         backgroundColor: new vscode.ThemeColor('editor.findMatchHighlightBackground'),
         isWholeLine: true,
@@ -44,6 +46,12 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
 
     resolveWebviewView(webviewView: vscode.WebviewView) {
         this.view = webviewView;
+        webviewView.onDidDispose(() => {
+            if (this.view !== webviewView) { return; }
+            this.inFlight?.abort();
+            this.view = undefined;
+            this.shown = undefined;
+        });
         webviewView.webview.options = {
             enableScripts: true,
             localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'extension', 'media')],
@@ -56,7 +64,7 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
     repoRoot(): string | undefined {
         const uri = vscode.window.activeTextEditor?.document.uri;
         const folder = (uri && vscode.workspace.getWorkspaceFolder(uri)) ?? vscode.workspace.workspaceFolders?.[0];
-        return folder?.uri.fsPath;
+        return folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined;
     }
 
     focus() {
@@ -120,15 +128,22 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
                     language: msg.language, query: msg.query,
                 });
                 break;
-            case 'explainResults':
-                await this.runExplain(msg.reqId, { query: msg.query, repo_path: this.repoRoot(), top_k: 5 },
-                    `Top results for "${msg.query}"`);
+            case 'explainResults': {
+                const shown = this.shown;
+                if (shown && shown.seq === msg.seq) {
+                    await this.runExplain(msg.reqId, { query: shown.text, repo_path: shown.root,
+                        live: shown.live, keyword_only: shown.live, top_k: 10 }, `Top results for "${shown.text}"`);
+                }
                 break;
+            }
             case 'openExternal':
                 if (EXTERNAL_LINKS.has(msg.url)) { await vscode.env.openExternal(vscode.Uri.parse(msg.url)); }
                 break;
             case 'jumpTo':
-                await this.jumpTo(msg.file, msg.line, msg.lineEnd);
+                if (this.shown?.seq === msg.seq) {
+                    const result = this.shown.results[msg.index];
+                    if (result) { await this.jumpTo(this.shown.root, result); }
+                }
                 break;
             case 'copy':
                 await vscode.env.clipboard.writeText(msg.text);
@@ -157,13 +172,19 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
     private async runQuery(text: string, live: boolean, seq: number) {
         // A newer keystroke supersedes the request in flight
         this.inFlight?.abort();
+        const repo = this.repoRoot();
+        if (!repo) {
+            this.post({ type: 'error', seq, message: 'Open a local workspace folder to search it.' });
+            return;
+        }
         const controller = new AbortController();
         this.inFlight = controller;
-        const repo = this.repoRoot();
         try {
             const res = await this.client.query(
-                { query: text, top_k: 10, live, repo_path: repo }, controller.signal);
-            this.post({ type: 'results', seq, repo, ...res });
+                { query: text, top_k: 10, live, keyword_only: live, repo_path: repo }, controller.signal);
+            if (controller.signal.aborted) { return; }
+            this.shown = { seq, root: repo, text, live, results: res.results };
+            this.post({ type: 'results', seq, live, folder: path.basename(repo) || repo, ...res });
         } catch (e: any) {
             if (controller.signal.aborted) { return; }
             this.post({ type: 'error', seq, message: describeError(e) });
@@ -175,7 +196,7 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
     async reindex(force: boolean) {
         const repo = this.repoRoot();
         if (!repo) {
-            this.post({ type: 'error', message: 'Open a folder to index it.' });
+            this.post({ type: 'indexFailed', message: 'Open a local workspace folder to index it.' });
             return;
         }
         if (this.indexing) { return; }
@@ -183,16 +204,26 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
         this.focus();
         this.post({ type: 'indexStart', force });
         try {
+            let completed = false;
             for await (const ev of this.client.index(repo, force)) {
                 if (ev.type === 'progress') {
                     this.post({ type: 'indexProgress', phase: ev.phase, done: ev.done, total: ev.total, file: ev.file });
                 } else if (ev.type === 'error') {
                     this.output.appendLine(`Index error in ${ev.file}: ${ev.message}`);
+                } else if (ev.type === 'failed') {
+                    throw new Error(ev.message);
                 } else if (ev.type === 'complete') {
+                    completed = true;
                     this.output.appendLine(
                         `Indexed ${repo}: ${ev.files} files (${ev.changed} changed, ${ev.removed} removed), ` +
                         `${ev.total_chunks} chunks, ${ev.embedded} embedded in ${ev.duration_ms}ms`);
-                    this.post({ ...ev, type: 'indexDone' });
+                    this.lastSuggestKey = '';
+                    this.post({ ...ev, type: 'indexDone', currentRepo: repo === this.repoRoot() });
+                    if (ev.failed_files) {
+                        void vscode.window.showWarningMessage(
+                            `CodeLens could not index ${ev.failed_files} file(s).`, 'Show Logs')
+                            .then(c => { if (c) { this.output.show(); } });
+                    }
                     if (ev.embed_error) {
                         vscode.window.showWarningMessage(
                             'CodeLens indexed your files, but embeddings failed. Keyword search works; ' +
@@ -201,40 +232,53 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
                     }
                 }
             }
+            if (!completed) { throw new Error('The indexing connection closed before completion. Check CodeLens logs.'); }
         } catch (e: any) {
-            this.post({ type: 'error', message: describeError(e) });
+            this.output.appendLine(`Index failed: ${describeError(e)}`);
+            this.post({ type: 'indexFailed', message: describeError(e) });
         } finally {
             this.indexing = false;
             await this.refreshStatus();
         }
     }
 
-    async refreshStatus() {
-        const health = await this.client.health();
+    async refreshStatus(knownHealth?: HealthResponse | null) {
+        if (!this.view) { return; }
+        const seq = ++this.statusSeq;
+        const repo = this.repoRoot();
+        const health = knownHealth === undefined ? await this.client.health() : knownHealth;
+        if (seq !== this.statusSeq) { return; }
         if (!health) {
             this.post({ type: 'status', online: false });
             return;
         }
+        if (!repo) {
+            this.post({ type: 'status', online: true, noWorkspace: true });
+            this.post({ type: 'suggestions', suggestions: [] });
+            this.lastSuggestKey = '';
+            return;
+        }
         try {
-            const status = await this.client.status(this.repoRoot());
+            const status = await this.client.status(repo);
+            if (seq !== this.statusSeq || repo !== this.repoRoot()) { return; }
             this.post({
                 type: 'status', online: true, ollama: health.ollama, modelPulled: health.embed_model_pulled,
                 embedModel: health.embed_model, explainModel: health.explain_model, ...status,
             });
-            await this.refreshSuggestions(status.indexed_chunks);
+            await this.refreshSuggestions(repo, status.indexed_chunks, seq);
         } catch (e: any) {
-            this.post({ type: 'status', online: false, message: describeError(e) });
+            if (seq === this.statusSeq) { this.post({ type: 'status', online: false, message: describeError(e) }); }
         }
     }
 
     /** Example searches from this repo's own symbols; refetched when the index changes. */
-    private async refreshSuggestions(chunks: number) {
-        const repo = this.repoRoot();
+    private async refreshSuggestions(repo: string, chunks: number, seq: number) {
         const key = `${repo}:${chunks}`;
         if (key === this.lastSuggestKey) { return; }
         try {
             const res = chunks > 0 ? await this.client.suggestions(repo)
                 : { suggestions: [], languages: [], kinds: [] };
+            if (seq !== this.statusSeq || repo !== this.repoRoot()) { return; }
             this.lastSuggestKey = key;
             this.post({ type: 'suggestions', ...res });
         } catch {
@@ -242,12 +286,14 @@ export class SearchPanelProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    private async jumpTo(file: string, line: number, lineEnd: number) {
-        const root = this.repoRoot();
-        if (!root) { return; }
-        const absolute = path.resolve(root, file);
-        if (path.relative(root, absolute).startsWith('..')) { return; }  // stay inside the workspace
+    private async jumpTo(root: string, { file_path: file, line_start: line, line_end: lineEnd }: ChunkResult) {
+        if (!vscode.workspace.workspaceFolders?.some(f => f.uri.scheme === 'file' && f.uri.fsPath === root)) { return; }
         try {
+            const [realRoot, absolute] = await Promise.all([
+                fs.promises.realpath(root), fs.promises.realpath(path.resolve(root, file)),
+            ]);
+            const relative = path.relative(realRoot, absolute);
+            if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) { return; }
             const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(absolute));
             const editor = await vscode.window.showTextDocument(doc);
             const start = Math.max(0, Math.min(line - 1, doc.lineCount - 1));

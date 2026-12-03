@@ -27,7 +27,7 @@ I join a large codebase. I know there's *some* function that refreshes JWT token
 
 Pure semantic search has the opposite problem: ask for `parseConfig` by name and an embedding model may rank a vaguely similar function above it.
 
-**CodeLens does both.** Every query runs a semantic search and a keyword search, and fuses the two rankings.
+**CodeLens does both.** The sidebar previews keyword matches as you type. Submit the query to combine keyword and semantic rankings when Ollama is available.
 
 ```
 Query: "where do we split camelCase identifiers"          (145 ms)
@@ -51,10 +51,10 @@ All of it runs locally. Turn the WiFi off; it still works.
 
 | | |
 |---|---|
-| **Hybrid search** | Semantic similarity (Ollama embeddings) and BM25 keyword search over symbol names, identifier sub-words, paths and code, merged with reciprocal-rank fusion. An exact symbol-name match always ranks first. Results are listed best first. |
+| **Hybrid search** | Semantic similarity (Ollama embeddings) and BM25 keyword search over names, paths and code, merged with reciprocal-rank fusion. A separate name index promotes exact matches, including qualified names such as `Session.refreshToken`. |
 | **Explain** | Ask a local model what a piece of code does: from a search result, or from any selection in the editor, no search needed. |
 | **Suggestions from your repo** | The example searches in the sidebar are built from the symbols in the repo you opened, not a fixed list. |
-| **Search as you type** | Results update while you type. The last word is matched as a prefix; stale responses are dropped. |
+| **Search as you type** | Keyword previews skip Ollama and match the last word as a prefix. Press Enter or click Search to include semantic results. |
 | **Filters** | `in:api -in:tests lang:py kind:function`, the same `key:value` style as [gyotaku](https://github.com/xevrion/gyotaku). An unfinished filter is ignored, not searched for, so results don't empty mid-keystroke. |
 | **Symbol-aware chunks** | tree-sitter splits code into functions, methods, classes and types (Python, TS/TSX, JS, Go, Rust, Java, C/C++, CUDA), named like `Class.method`. Classes get a compact summary chunk; long functions are split into overlapping parts. |
 | **Incremental and live** | Only changed files are re-chunked; only new content is re-embedded. A function that moved keeps its vector and gets its new line numbers. A file watcher picks up saves, creates, renames and deletes, and respects `.gitignore`. |
@@ -135,7 +135,7 @@ Open the folder in VS Code and press F5 to start an Extension Development Host. 
 
 1. **Open a project** and click the CodeLens icon in the activity bar (or press `Cmd/Ctrl+Alt+K`).
 2. **Index it.** Click **Index workspace** in the sidebar the first time, or **Re-index** later. After that a file watcher keeps the index current as you save. The progress bar shows files read, then chunks embedded.
-3. **Search.** Type a question ("where do we retry failed requests") or a name (`parseConfig`). Results update as you type and are listed best match first. Add [filters](#-search-syntax) such as `-in:tests` or `lang:py`. Not sure what to type? The sidebar suggests a few searches built from your repo's own code.
+3. **Search.** Type a question ("where do we retry failed requests") or a name (`parseConfig`). Keyword previews update as you type. Press **Enter** or click **Search** to include semantic results. In a multi-root workspace, the active editor's folder is searched, and each result stays tied to that folder. Add [filters](#-search-syntax) such as `-in:tests` or `lang:py`. The sidebar suggests searches built from your repo's code.
 4. **Use a result.**
    - Click the card, press `Enter`, or click **Open** to jump to the code. The lines flash briefly.
    - **Explain** asks the local model what that code does. The answer appears under the code; click again to hide it.
@@ -228,9 +228,9 @@ A query made only of filters, such as `kind:class in:models`, lists every matchi
 
 | Key | Action |
 |---|---|
-| Type | Search as you type |
+| Type | Preview keyword matches |
 | `↑` `↓` | Select a result |
-| `Enter` | Open the selected result, or search |
+| `Enter` | Open the selected result, or submit a hybrid search |
 | `Esc` | Clear the selection, then the query |
 | `Cmd/Ctrl+Alt+K` | Focus CodeLens search |
 | Shift+click **Re-index** | Rebuild the index from scratch |
@@ -273,8 +273,8 @@ The backend only answers local requests: requests with a non-local `Host` header
 
 | Endpoint | |
 |---|---|
-| `POST /index` `{repo_path, force_reindex?}` | Server-sent events: `start`, `progress` (`phase: scan\|embed`, `done`, `total`, `file`), `error` (per file, non-fatal), `complete` (counts, `embed_error`, `duration_ms`). Starts watching the repo. `409` if that repo is already being indexed. |
-| `POST /query` `{query, repo_path?, top_k?, explain?, live?}` | `results` best first (file, lines, symbol, kind, language, code, `score` = cosine similarity or `null`, `match` = `both\|semantic\|keyword\|filter`), parsed `filters`, `terms`, `warnings`, `explain_text`, `query_ms`, `total_indexed` |
+| `POST /index` `{repo_path, force_reindex?}` | Server-sent events: `start`, `progress` (`phase: scan\|embed`, `done`, `total`, `file`), `error` (per file, non-fatal), then `complete` (counts, `embed_error`, `duration_ms`) or `failed`. Starts watching the repo. `409` if that repo is already being indexed. |
+| `POST /query` `{query, repo_path?, top_k?, explain?, live?, keyword_only?}` | `results` best first (file, lines, symbol, kind, language, code, `score` = cosine similarity or `null`, `match` = `both\|semantic\|keyword\|filter`), parsed `filters`, `terms`, `warnings`, `explain_text`, `query_ms`, `total_indexed`. `keyword_only` bypasses Ollama; `live` enables prefix matching. |
 | `POST /explain` `{code, file_path?, symbol_name?, language?, query?}` or `{query, repo_path?, top_k?}` | `explain_text`, `model`, `ms`. With `code`, explains that snippet without searching. With only `query`, searches and explains the top results. `503` with a fix-it message if Ollama or the model is missing. |
 | `GET /suggestions?repo_path=` | `suggestions` (example searches built from the repo's symbols), `languages`, `kinds` |
 | `GET /status?repo_path=` | Chunk, file and embedded counts, vector backend, indexing and watching state, known repos |
@@ -284,7 +284,9 @@ The backend only answers local requests: requests with a non-local `Host` header
 
 ## 🔒 Privacy
 
-Everything runs on your machine: no telemetry, no accounts, no network access except to your local Ollama. The index lives in `~/.codelens/` and can be deleted at any time. Files ignored by git, files over 512 KB, and minified or binary files are never indexed.
+With local Ollama models, search runs offline after installation and model downloads. CodeLens has no telemetry or accounts. If you configure a remote Ollama host or choose a cloud model, snippets sent for embeddings or explanations may leave your machine. The index stores source text in `~/.codelens/` and can be deleted at any time.
+
+CodeLens skips symbolic links, special files, large files (512 KB by default), and files detected as binary or minified. In Git worktrees it excludes ignored untracked files; already-tracked files still follow Git's rules. The VS Code extension runs in trusted workspaces only. If an older version indexed symlinks, re-index the affected workspace to remove those results.
 
 ---
 
@@ -320,6 +322,8 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m pytest          # backend tests, no Ollama needed (a fake embedder is used)
 
 npm install
+npx playwright-core install chromium
+npm run test:panel                  # sidebar behavior in headless Chromium
 npm run watch                       # then F5 in VS Code
 npm run package                     # builds codelens-<version>.vsix, backend included
 ```

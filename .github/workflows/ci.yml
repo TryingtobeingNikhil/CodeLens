@@ -32,6 +32,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc -p ./
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:panel
       - run: npx vsce package --out codelens.vsix
       - uses: actions/upload-artifact@v4
         with:

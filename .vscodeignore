@@ -21,3 +21,4 @@ backend.Dockerfile
 .env.example
 scripts/**
 docs/**
+demo.sh

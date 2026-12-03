@@ -24,9 +24,9 @@ from typing import Any, Optional
 from ollama import Client
 
 from backend.config import Settings
-from backend.db_client import get_db
+from backend.db_client import VectorDimensionError, get_db
 from backend.embedder import EmbeddingError, get_embedder
-from backend.text import fts_match_expression, query_tokens
+from backend.text import fts_match_expression, query_tokens, symbol_key
 
 logger = logging.getLogger(__name__)
 
@@ -139,13 +139,13 @@ def _overlap(a: dict, b: dict) -> float:
 def _collapse(results: list[dict]) -> list[dict]:
     """Drop repeats: parts of the same symbol, and overlapping text windows."""
     kept: list[dict] = []
-    seen_symbols: set[tuple[str, str]] = set()
+    seen_symbols: set[tuple[str, str, str]] = set()
     for r in results:
-        key = (r["file_path"], r["symbol_name"])
+        key = (r["repo"], r["file_path"], r["symbol_name"])
         if key in seen_symbols:
             continue
         if r["kind"] in {"text", "block"} and any(
-                k["file_path"] == r["file_path"] and k["kind"] in {"text", "block"}
+                k["repo"] == r["repo"] and k["file_path"] == r["file_path"] and k["kind"] in {"text", "block"}
                 and _overlap(k, r) > 0.5 for k in kept):
             continue
         seen_symbols.add(key)
@@ -153,12 +153,8 @@ def _collapse(results: list[dict]) -> list[dict]:
     return kept
 
 
-def _compact(s: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", s.lower())
-
-
 def search(query: str, repo: Optional[str] = None, top_k: int = 10,
-           live: bool = False) -> dict[str, Any]:
+           live: bool = False, keyword_only: bool = False) -> dict[str, Any]:
     """Synchronous hybrid search. `live` treats the last word as a prefix (search-as-you-type)."""
     db = get_db()
     pq = parse_query(query)
@@ -179,15 +175,22 @@ def search(query: str, repo: Optional[str] = None, top_k: int = 10,
     # Semantic
     qvec = None
     vector_hits: list[tuple[int, float]] = []
-    try:
-        qvec = get_embedder().embed_query(text)
-        vector_hits = db.vector_search(qvec, where, params, repo, k=candidates)
-    except EmbeddingError as e:
-        warnings.append(f"Semantic search unavailable, showing keyword matches only: {e}")
+    if not keyword_only:
+        if not db.has_embeddings(repo):
+            warnings.append("No embeddings yet. Showing keyword matches; re-index with Ollama running to enable semantic search.")
+        else:
+            try:
+                qvec = get_embedder().embed_query(text)
+                vector_hits = db.vector_search(qvec, where, params, repo, k=candidates)
+            except (EmbeddingError, VectorDimensionError) as e:
+                qvec = None
+                warnings.append(f"Semantic search unavailable, showing keyword matches only: {e}")
 
     # Keyword
     match = fts_match_expression(text, prefix_last=live)
     keyword_hits = db.keyword_search(match, where, params, repo, k=candidates) if match else []
+    key = symbol_key(text) if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", text) else ""
+    exact = set(db.exact_symbols(key, where, params, repo, k=candidates)) if key else set()
 
     # Reciprocal-rank fusion
     fused: dict[int, float] = {}
@@ -197,14 +200,18 @@ def search(query: str, repo: Optional[str] = None, top_k: int = 10,
             fused[cid] = fused.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
             sources.setdefault(cid, set()).add(source)
 
+    for cid in sorted(exact):
+        fused.setdefault(cid, 0.0)
+        sources.setdefault(cid, set()).add("keyword")
+
     rows = db.get_chunks(list(fused))
-    compact_query = _compact(text)
     # Only a name-like query (one or two words) boosts symbols matching one of its words;
     # in a sentence, an ordinary word that happens to be a helper's name must not win
     tokens = {t for t in query_tokens(text) if len(t) >= 4} if len(text.split()) <= 2 else set()
     for cid, row in rows.items():
-        sym = _compact((row["symbol_name"] or "").split(".")[-1])
-        if sym and sym == compact_query:
+        full = symbol_key(row["symbol_name"] or "")
+        sym = full.rsplit(".", 1)[-1]
+        if key and (full if "." in key else sym) == key:
             fused[cid] += EXACT_SYMBOL_BONUS
         elif sym and sym in tokens:
             fused[cid] += PARTIAL_SYMBOL_BONUS
@@ -288,9 +295,10 @@ def explain(query: str, results: list[dict]) -> str:
 
 
 def search_with_explain(query: str, repo: Optional[str] = None, top_k: int = 10,
-                        explain_mode: bool = False, live: bool = False) -> dict[str, Any]:
+                        explain_mode: bool = False, live: bool = False,
+                        keyword_only: bool = False) -> dict[str, Any]:
     start = time.time()
-    data = search(query, repo=repo, top_k=top_k, live=live)
+    data = search(query, repo=repo, top_k=top_k, live=live, keyword_only=keyword_only)
     data["explain_text"] = explain(parse_query(query).text or query, data["results"]) \
         if explain_mode and data["results"] else None
     data["query_ms"] = int((time.time() - start) * 1000)
@@ -298,8 +306,9 @@ def search_with_explain(query: str, repo: Optional[str] = None, top_k: int = 10,
 
 
 async def run_query(query: str, top_k: int = 10, explain: bool = False,
-                    repo: Optional[str] = None, live: bool = False) -> dict[str, Any]:
-    return await asyncio.to_thread(search_with_explain, query, repo, top_k, explain, live)
+                    repo: Optional[str] = None, live: bool = False,
+                    keyword_only: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(search_with_explain, query, repo, top_k, explain, live, keyword_only)
 
 
 def run_query_sync(query: str, top_k: int = 10, explain: bool = False,

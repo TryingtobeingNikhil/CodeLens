@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn, spawnSync, ChildProcess } from 'child_process';
+import { spawn, execFile, ChildProcess } from 'child_process';
+import { promisify } from 'util';
 import { CodeLensClient } from './client';
 import { SearchPanelProvider } from './searchPanel';
 
@@ -10,7 +11,8 @@ let statusBarItem: vscode.StatusBarItem;
 let pollInterval: NodeJS.Timeout | undefined;
 let output: vscode.OutputChannel;
 
-const REQUIRED_MODULES = 'import fastapi, uvicorn, ollama, tree_sitter, numpy, watchdog, dotenv';
+const REQUIRED_MODULES = 'import uvicorn; import backend.main';
+const exec = promisify(execFile);
 
 function config() {
     return vscode.workspace.getConfiguration('codelens');
@@ -30,6 +32,8 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.window.registerWebviewViewProvider('codelens.sidebar', provider, {
             webviewOptions: { retainContextWhenHidden: true },
         }),
+        vscode.window.onDidChangeActiveTextEditor(() => void provider.refreshStatus()),
+        vscode.workspace.onDidChangeWorkspaceFolders(() => void provider.refreshStatus()),
     );
 
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
@@ -70,24 +74,23 @@ export async function activate(context: vscode.ExtensionContext) {
             const dir = resolveBackendDir(context);
             if (!dir) { return; }
             if (await setUpManagedEnv(context, dir)) {
-                stopBackend();
+                await starting;
+                await stopBackend();
                 await ensureBackend(context, client);
-                provider.refreshStatus();
+                void provider.refreshStatus();
             }
         }),
         vscode.commands.registerCommand('codelens.restartBackend', async () => {
-            stopBackend();
+            await starting;
+            await stopBackend();
             await ensureBackend(context, client);
-            provider.refreshStatus();
+            void provider.refreshStatus();
         }),
     );
 
     // Don't block activation on the backend: the panel reports it as offline until it's up
-    ensureBackend(context, client).finally(() => {
-        provider.refreshStatus();
-        pollStatus(client, provider);
-        pollInterval = setInterval(() => pollStatus(client, provider), 15000);
-    });
+    void ensureBackend(context, client).then(() => pollStatus(client, provider));
+    pollInterval = setInterval(() => void pollStatus(client, provider), 15000);
 }
 
 /** Directory containing `backend/main.py`: the setting, else the extension's own folder. */
@@ -115,19 +118,29 @@ function pythonCandidates(context: vscode.ExtensionContext, backendDir: string):
         'python3', 'python'].filter(Boolean);
 }
 
-function findPython(context: vscode.ExtensionContext, backendDir: string): string | undefined {
-    return pythonCandidates(context, backendDir).find(
-        p => spawnSync(p, ['-c', REQUIRED_MODULES], { cwd: backendDir, timeout: 20000 }).status === 0,
-    );
+async function findPython(context: vscode.ExtensionContext, backendDir: string): Promise<string | undefined> {
+    for (const p of new Set(pythonCandidates(context, backendDir))) {
+        try {
+            await exec(p, ['-c', `import sys; sys.version_info >= (3, 10) or sys.exit(1); ${REQUIRED_MODULES}`],
+                { cwd: backendDir, timeout: 10000 });
+            return p;
+        } catch { /* try the next interpreter */ }
+    }
+    return undefined;
 }
 
 /** A Python 3.10+ to create the private environment with. */
-function findBasePython(): string[] | undefined {
+async function findBasePython(): Promise<string[] | undefined> {
     const candidates: string[][] = process.platform === 'win32'
         ? [['py', '-3'], ['python'], ['python3']]
         : [['python3.12'], ['python3.11'], ['python3.10'], ['python3'], ['python']];
-    return candidates.find(([cmd, ...args]) => spawnSync(cmd, [...args, '-c',
-        'import sys, venv; sys.exit(0 if sys.version_info >= (3, 10) else 1)'], { timeout: 10000 }).status === 0);
+    for (const [cmd, ...args] of candidates) {
+        try {
+            await exec(cmd, [...args, '-c', 'import sys, venv; assert sys.version_info >= (3, 10)'], { timeout: 5000 });
+            return [cmd, ...args];
+        } catch { /* try the next interpreter */ }
+    }
+    return undefined;
 }
 
 /** Backend dependencies, read from the bundled pyproject.toml so they are listed once. */
@@ -156,7 +169,7 @@ function run(cmd: string, args: string[], token: vscode.CancellationToken): Prom
  * Ollama is not installed: it is optional and left to the user.
  */
 async function setUpManagedEnv(context: vscode.ExtensionContext, backendDir: string): Promise<boolean> {
-    const base = findBasePython();
+    const base = await findBasePython();
     if (!base) {
         const choice = await vscode.window.showErrorMessage(
             'CodeLens needs Python 3.10 or newer to run its local search engine. Install it, then try again.',
@@ -191,7 +204,16 @@ async function setUpManagedEnv(context: vscode.ExtensionContext, backendDir: str
     }
 }
 
-async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensClient): Promise<void> {
+let starting: Promise<void> | undefined;
+
+function ensureBackend(context: vscode.ExtensionContext, client: CodeLensClient): Promise<void> {
+    starting ??= startBackend(context, client).catch(error => {
+        output.appendLine(`Could not start the backend: ${error.message}`);
+    }).finally(() => { starting = undefined; });
+    return starting;
+}
+
+async function startBackend(context: vscode.ExtensionContext, client: CodeLensClient): Promise<void> {
     if (await client.health()) {
         output.appendLine(`Using the CodeLens backend already running at ${baseUrl()}`);
         return;
@@ -210,7 +232,7 @@ async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensC
         return;
     }
 
-    let python = findPython(context, backendDir);
+    let python = await findPython(context, backendDir);
     if (!python) {
         output.appendLine('No Python environment with the backend dependencies was found.');
         const choice = await vscode.window.showInformationMessage(
@@ -222,7 +244,7 @@ async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensC
             return;
         }
         if (choice !== 'Set Up' || !(await setUpManagedEnv(context, backendDir))) { return; }
-        python = findPython(context, backendDir);
+        python = await findPython(context, backendDir);
         if (!python) {
             vscode.window.showErrorMessage('CodeLens: the environment was created but the backend still cannot ' +
                 'load its packages.', 'Show Logs').then(c => { if (c) { output.show(); } });
@@ -233,7 +255,7 @@ async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensC
     const port = String(config().get<number>('port', 8000));
     output.appendLine(`Starting backend: ${python} -m uvicorn backend.main:app --port ${port} (in ${backendDir})`);
     const startedAt = Date.now();
-    backendProcess = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', port], {
+    const child = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', port], {
         cwd: backendDir,
         env: {
             ...process.env,
@@ -242,10 +264,16 @@ async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensC
             PATH: `/Applications/Ollama.app/Contents/Resources${path.delimiter}${process.env.PATH ?? ''}`,
         },
     });
-    backendProcess.stdout?.on('data', d => output.append(d.toString()));
-    backendProcess.stderr?.on('data', d => output.append(d.toString()));
-    backendProcess.on('exit', code => {
+    backendProcess = child;
+    child.stdout?.on('data', d => output.append(d.toString()));
+    child.stderr?.on('data', d => output.append(d.toString()));
+    child.on('error', error => {
+        output.appendLine(`Could not launch backend: ${error.message}`);
+        if (backendProcess === child) { backendProcess = undefined; }
+    });
+    child.on('exit', code => {
         output.appendLine(`Backend exited with code ${code}`);
+        if (backendProcess !== child) { return; }
         backendProcess = undefined;
         statusBarItem.text = '$(database) CodeLens: Offline';
         if (Date.now() - startedAt < 15000 && code !== 0 && code !== null) {
@@ -254,7 +282,7 @@ async function ensureBackend(context: vscode.ExtensionContext, client: CodeLensC
         }
     });
 
-    for (let i = 0; i < 40 && backendProcess; i++) {
+    for (let i = 0; i < 40 && backendProcess === child; i++) {
         if (await client.health(1000)) { return; }
         await new Promise(r => setTimeout(r, 500));
     }
@@ -272,12 +300,19 @@ function backendEnv(): Record<string, string> {
 
 async function pollStatus(client: CodeLensClient, provider: SearchPanelProvider) {
     const health = await client.health();
+    void provider.refreshStatus(health ?? null);
     if (!health) {
         statusBarItem.text = '$(database) CodeLens: Offline';
         return;
     }
+    const repo = provider.repoRoot();
+    if (!repo) {
+        statusBarItem.text = '$(database) CodeLens';
+        statusBarItem.tooltip = 'Open a local workspace folder to search it';
+        return;
+    }
     try {
-        const status = await client.status(provider.repoRoot());
+        const status = await client.status(repo);
         statusBarItem.text = status.indexing
             ? '$(sync~spin) CodeLens: indexing'
             : `$(database) CodeLens: ${status.indexed_chunks} chunks`;
@@ -289,14 +324,20 @@ async function pollStatus(client: CodeLensClient, provider: SearchPanelProvider)
     }
 }
 
-function stopBackend() {
-    if (backendProcess && !backendProcess.killed) {
-        backendProcess.kill('SIGINT');
-    }
+async function stopBackend() {
+    const child = backendProcess;
+    if (!child) { return; }
     backendProcess = undefined;
+    await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+        }, 3000);
+        child.once('close', () => { clearTimeout(timer); resolve(); });
+        child.kill('SIGINT');
+    });
 }
 
-export function deactivate() {
+export async function deactivate() {
     if (pollInterval) { clearInterval(pollInterval); }
-    stopBackend();
+    await stopBackend();
 }

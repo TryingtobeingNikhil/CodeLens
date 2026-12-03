@@ -11,6 +11,10 @@
   "engines": {
     "vscode": "^1.86.0"
   },
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
   "categories": [
     "Other",
     "Programming Languages"
@@ -115,16 +119,21 @@
       "properties": {
         "codelens.pythonPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Python used to run the backend. Empty: the backend folder's .venv, then python3."
         },
         "codelens.backendPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Folder containing backend/main.py. Empty: the copy bundled with the extension."
         },
         "codelens.port": {
-          "type": "number",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "scope": "machine",
           "default": 8000,
           "description": "Port of the local backend."
         },
@@ -135,6 +144,7 @@
         },
         "codelens.ollamaHost": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Ollama address for a backend started by the extension, e.g. http://localhost:11434. Empty: the backend's default (OLLAMA_HOST or http://localhost:11434). Ollama is optional: without it, search matches words only and Explain is off."
         },
@@ -150,6 +160,7 @@
     "build": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "compile": "tsc -p ./",
+    "test:panel": "node --test tests/panel.test.mjs",
     "vscode:prepublish": "npm run compile",
     "package": "vsce package"
   },

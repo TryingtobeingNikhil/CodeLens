@@ -1,6 +1,9 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
+from backend import main
 from tests.conftest import write
 
 
@@ -33,3 +36,26 @@ def test_index_stream_then_query(client, repo):
 def test_bad_inputs(client):
     assert client.post("/query", json={"query": "  "}).status_code == 400
     assert client.post("/index", json={"repo_path": "/definitely/not/here"}).status_code == 400
+    assert client.post("/index", json={"repo_path": ""}).status_code == 400
+
+
+def test_index_reserves_job_before_worker_runs(client, repo, monkeypatch):
+    entered, finish = Event(), Event()
+
+    def wait_before_index(*args, **kwargs):
+        entered.set()
+        assert finish.wait(timeout=5)
+        raise RuntimeError("indexing stopped")
+
+    monkeypatch.setattr(main.get_indexer(os.path.realpath(repo)), "index", wait_before_index)
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(client.post, "/index", json={"repo_path": repo})
+        try:
+            assert entered.wait(timeout=5)
+            assert client.post("/index", json={"repo_path": repo}).status_code == 409
+            assert client.get("/status", params={"repo_path": repo}).json()["indexing"]
+        finally:
+            finish.set()
+        events = [json.loads(line[6:]) for line in first.result(timeout=5).iter_lines() if line.startswith("data: ")]
+    assert events[-1] == {"type": "failed", "message": "indexing stopped"}
+    assert not client.get("/status", params={"repo_path": repo}).json()["indexing"]

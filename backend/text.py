@@ -16,6 +16,12 @@ you your all any find get code function functions method methods file files hand
 MAX_TERMS = 400
 
 
+def symbol_key(name: str) -> str:
+    """Match naming styles while retaining qualified-name boundaries."""
+    return ".".join("".join(c for c in part.casefold() if c.isalnum())
+                    for part in name.split("."))
+
+
 def split_identifier(ident: str) -> list[str]:
     """`parseHTTPConfig_v2` -> ['parse', 'http', 'config', 'v', '2']"""
     parts: list[str] = []

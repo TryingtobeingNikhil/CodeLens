@@ -12,6 +12,7 @@ export interface QueryRequest {
     repo_path?: string;
     /** Search-as-you-type: the last word is matched as a prefix. */
     live?: boolean;
+    keyword_only?: boolean;
 }
 
 export type MatchSource = 'both' | 'semantic' | 'keyword' | 'filter';
@@ -57,6 +58,8 @@ export interface ExplainRequest {
     query?: string;
     repo_path?: string;
     top_k?: number;
+    live?: boolean;
+    keyword_only?: boolean;
 }
 
 export interface ExplainResponse {
@@ -77,12 +80,14 @@ export type IndexEvent =
     | { type: 'start'; repo: string }
     | { type: 'progress'; phase: 'scan' | 'embed'; done: number; total: number; file: string; chunks?: number }
     | { type: 'error'; message: string; file: string }
+    | { type: 'failed'; message: string }
     | {
           type: 'complete';
           files: number;
           changed: number;
           unchanged: number;
           removed: number;
+          failed_files?: number;
           total_chunks: number;
           embedded: number;
           embed_error: string | null;
@@ -102,6 +107,7 @@ export interface StatusResponse {
 }
 
 export interface HealthResponse {
+    service?: 'codelens';
     ollama: boolean;
     embed_model: string;
     embed_model_pulled: boolean;

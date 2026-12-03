@@ -266,13 +266,15 @@
     </div>
 
     <input type="text" id="query-input" class="search-input"
+           aria-label="Search this workspace folder" maxlength="4000"
            placeholder="Ask anything, or type a symbol name" autocomplete="off" spellcheck="false">
     <div class="search-controls">
-        <button class="search-btn" id="btn-search">Search</button>
+        <button class="search-btn" id="btn-search" title="Search by keyword and meaning when Ollama is available">Search</button>
     </div>
 
     <div id="filter-row" class="filter-row hidden"></div>
     <div id="notices"></div>
+    <div id="index-error" class="notice error hidden" role="alert"></div>
 
     <div id="progress" class="progress-view hidden">
         <div id="prog-phase">Reading files</div>
@@ -282,7 +284,7 @@
 
     <div id="explain"></div>
     <div id="meta" class="metadata-row hidden">
-        <span id="meta-text"></span>
+        <span id="meta-text" aria-live="polite"></span>
         <button class="link-btn" id="btn-explain-results" title="Ask the local model to answer your query using the top results">Explain results</button>
     </div>
     <ul id="results"></ul>
@@ -320,7 +322,7 @@
             suggestSection: $('suggest-section'), suggestions: $('suggestions'),
             langExample: $('lang-example'), langList: $('lang-list'), kindList: $('kind-list'),
             empty: $('empty'), badge: $('chunk-badge'), dot: $('health-dot'), explainBox: $('explain'),
-            notices: $('notices'), filters: $('filter-row'),
+            notices: $('notices'), filters: $('filter-row'), indexError: $('index-error'),
             progress: $('progress'), progPhase: $('prog-phase'), progBar: $('prog-bar'), progFile: $('prog-file'),
         };
 
@@ -332,6 +334,7 @@
         let cards = [];
         let lastResults = [];
         let lastQuery = '';
+        let shownQuery = '';
         let indexing = false;
         let chunkCount = null;
         let explainModel = 'the local model';
@@ -461,7 +464,7 @@
             card.querySelector('.code-block').after(box);
             const reqId = `card-${++explainSeq}`;
             explainTargets.set(reqId, box);
-            const text = lastQuery.replace(/(^|\s)-?(in|lang|kind):("[^"]*"?|\S*)/gi, ' ').trim();
+            const text = shownQuery.replace(/(^|\s)-?(in|lang|kind):("[^"]*"?|\S*)/gi, ' ').trim();
             vscode.postMessage({
                 type: 'explainSnippet', reqId, code: r.chunk_text, file: r.file_path,
                 symbol: r.symbol_name, language: r.language, query: text || undefined,
@@ -469,8 +472,8 @@
         }
 
         function explainResults() {
-            if (!lastQuery) return;
-            vscode.postMessage({ type: 'explainResults', reqId: `results-${++explainSeq}`, query: lastQuery });
+            if (!lastResults.length) return;
+            vscode.postMessage({ type: 'explainResults', reqId: `results-${++explainSeq}`, seq: shownSeq });
         }
 
         /** Box on top for answers not tied to one card (results, editor selection). */
@@ -495,6 +498,7 @@
             ui.meta.classList.add('hidden');
             ui.filters.classList.add('hidden');
             cards = [];
+            lastResults = [];
             selected = -1;
         }
 
@@ -515,20 +519,23 @@
 
         function renderResults(msg) {
             clearResults();
-            ui.notices.innerHTML = '';
+            ui.notices.querySelectorAll(':scope > :not(.status-notice)').forEach(n => n.remove());
             lastResults = msg.results;
+            shownQuery = lastQuery;
             showEmptyState(false);
             (msg.warnings || []).forEach(w => notice(w));
             renderFilters(msg.filters || {});
 
             ui.meta.classList.remove('hidden');
-            ui.metaText.textContent = `${msg.results.length} result${msg.results.length === 1 ? '' : 's'}, best first (${msg.query_ms} ms)`;
+            ui.metaText.textContent = `${msg.results.length} result${msg.results.length === 1 ? '' : 's'} · ${msg.folder} · ` +
+                (msg.live ? 'Keyword preview' : `${msg.query_ms} ms`);
             ui.btnExplainResults.classList.toggle('hidden', !msg.results.length);
             if (msg.total_indexed !== undefined) setChunkCount(msg.total_indexed);
 
             if (!msg.results.length) {
                 ui.results.innerHTML = chunkCount === 0
                     ? '<div class="empty">This workspace is not indexed yet. Click Re-index.</div>'
+                    : msg.live ? '<div class="empty">No keyword matches yet. Press Enter to search by meaning when Ollama is available.</div>'
                     : '<div class="empty">No matches. Try other words or remove a filter.</div>';
                 return;
             }
@@ -570,7 +577,7 @@
                     if (e.target.closest('.card-explain')) return;   // let people read and select the answer
                     if (window.getSelection().toString()) return;  // let people select code text
                     select(idx);
-                    jump(r);
+                    jump(idx);
                 });
                 ui.results.appendChild(li);
                 cards.push(li);
@@ -586,8 +593,8 @@
             }
         }
 
-        function jump(r) {
-            vscode.postMessage({ type: 'jumpTo', file: r.file_path, line: r.line_start, lineEnd: r.line_end });
+        function jump(index) {
+            vscode.postMessage({ type: 'jumpTo', seq: shownSeq, index });
         }
 
         function setChunkCount(n) {
@@ -616,16 +623,17 @@
 
         ui.input.addEventListener('input', () => {
             clearTimeout(liveTimer);
+            seq += 1;   // invalidate old responses immediately, before the debounce
             const q = ui.input.value.trim();
             vscode.setState({ query: ui.input.value });
             if (!q) {
-                seq += 1;   // drop results still in flight
+                lastQuery = '';
                 clearResults();
                 ui.notices.innerHTML = '';
                 showEmptyState(true);
                 return;
             }
-            if (hasContent(q) && q !== lastQuery) {
+            if (hasContent(q)) {
                 liveTimer = setTimeout(() => sendQuery(true), LIVE_DELAY_MS);
             }
         });
@@ -633,8 +641,8 @@
         ui.input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                if (selected >= 0 && lastResults[selected] && ui.input.value.trim() === lastQuery) {
-                    jump(lastResults[selected]);
+                if (selected >= 0 && lastResults[selected] && shownSeq === seq && ui.input.value.trim() === shownQuery) {
+                    jump(selected);
                 } else {
                     lastQuery = '';
                     sendQuery(false);
@@ -678,12 +686,10 @@
             });
             ui.suggestSection.classList.toggle('hidden', !(msg.suggestions || []).length);
             const langs = (msg.languages || []).slice(0, 8);
-            if (langs.length) {
-                ui.langExample.textContent = 'lang:' + langs[0];
-                ui.langList.textContent = 'in this repo: ' + langs.join(', ');
-            }
+            ui.langExample.textContent = 'lang:' + (langs[0] || 'py');
+            ui.langList.textContent = langs.length ? 'in this repo: ' + langs.join(', ') : 'py, ts, js, go, rs, java, cpp, cuda, md';
             const kinds = (msg.kinds || []).filter(k => k !== 'block').slice(0, 6);
-            if (kinds.length) ui.kindList.textContent = kinds.join(', ');
+            ui.kindList.textContent = kinds.length ? kinds.join(', ') : 'function, method, class, type, interface, text';
         }
 
         // ---------------------------------------------------------------
@@ -693,15 +699,14 @@
             const msg = event.data;
             switch (msg.type) {
                 case 'results':
-                    if (msg.seq < seq) return;   // a newer query is on its way
+                    if (msg.seq !== seq) return;   // a newer query is on its way
                     shownSeq = msg.seq;
                     renderResults(msg);
                     break;
 
                 case 'error':
                     if (msg.seq !== undefined && msg.seq < seq) return;
-                    ui.results.innerHTML = '';
-                    cards = [];
+                    clearResults();
                     ui.notices.innerHTML = '';
                     notice(msg.message, 'error');
                     break;
@@ -718,7 +723,7 @@
 
                 case 'explainResult':
                 case 'explainError': {
-                    const box = msg.title ? topExplainBox(msg.reqId, msg.title) : explainTargets.get(msg.reqId);
+                    const box = explainTargets.get(msg.reqId);
                     explainTargets.delete(msg.reqId);
                     if (!box || !box.isConnected) break;   // closed, or its results were replaced
                     if (msg.type === 'explainResult') {
@@ -743,6 +748,7 @@
 
                 case 'indexStart':
                     indexing = true;
+                    ui.indexError.classList.add('hidden');
                     ui.btnReindex.disabled = true;
                     ui.progress.classList.remove('hidden');
                     ui.progPhase.textContent = msg.force ? 'Rebuilding index' : 'Reading files';
@@ -764,12 +770,23 @@
                     indexing = false;
                     ui.btnReindex.disabled = false;
                     ui.progress.classList.add('hidden');
-                    setChunkCount(msg.total_chunks);
-                    if (lastQuery) { lastQuery = ''; sendQuery(false); }
+                    ui.indexError.classList.add('hidden');
+                    if (msg.currentRepo) {
+                        setChunkCount(msg.total_chunks);
+                        if (ui.input.value.trim()) sendQuery(false);
+                    }
+                    break;
+
+                case 'indexFailed':
+                    indexing = false;
+                    ui.btnReindex.disabled = false;
+                    ui.progress.classList.add('hidden');
+                    ui.indexError.textContent = msg.message;
+                    ui.indexError.classList.remove('hidden');
                     break;
 
                 case 'status': {
-                    if (!indexing) ui.btnReindex.disabled = !!msg.indexing;
+                    if (!indexing) ui.btnReindex.disabled = !!(msg.indexing || msg.noWorkspace);
                     ui.notices.querySelectorAll('.status-notice').forEach(n => n.remove());
                     if (!msg.online) {
                         ui.dot.className = 'status-dot red';
@@ -777,10 +794,17 @@
                         ui.badge.textContent = 'offline';
                         break;
                     }
+                    if (msg.noWorkspace) {
+                        ui.dot.className = 'status-dot amber';
+                        ui.dot.title = 'No local workspace folder';
+                        ui.badge.textContent = 'no folder';
+                        notice('Open a local workspace folder to search and index it.', 'status-notice');
+                        break;
+                    }
                     setChunkCount(msg.indexed_chunks);
                     if (msg.explainModel) explainModel = msg.explainModel;
                     const partial = msg.embedded_chunks < msg.indexed_chunks;
-                    ui.dot.className = 'status-dot ' + (!msg.ollama || partial ? 'amber' : 'green');
+                    ui.dot.className = 'status-dot ' + (!msg.ollama || !msg.modelPulled || partial ? 'amber' : 'green');
                     ui.dot.title = !msg.ollama
                         ? 'Ollama is offline: keyword search only'
                         : partial ? `${msg.embedded_chunks} of ${msg.indexed_chunks} chunks have vectors`
