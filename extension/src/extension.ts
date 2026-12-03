@@ -1,8 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn, execFile, ChildProcess } from 'child_process';
-import { promisify } from 'util';
+import { spawn, ChildProcess } from 'child_process';
 import { CodeLensClient } from './client';
 import { SearchPanelProvider } from './searchPanel';
 
@@ -12,7 +11,6 @@ let pollInterval: NodeJS.Timeout | undefined;
 let output: vscode.OutputChannel;
 
 const REQUIRED_MODULES = 'import uvicorn; import backend.main';
-const exec = promisify(execFile);
 
 function config() {
     return vscode.workspace.getConfiguration('codelens');
@@ -118,13 +116,19 @@ function pythonCandidates(context: vscode.ExtensionContext, backendDir: string):
         'python3', 'python'].filter(Boolean);
 }
 
+/** Exit code of a short probe command, without blocking the extension host. */
+function probe(cmd: string, args: string[], timeout: number, cwd?: string): Promise<number | null> {
+    return new Promise(resolve => {
+        const child = spawn(cmd, args, { cwd, timeout, stdio: 'ignore' });
+        child.on('error', () => resolve(null));
+        child.on('exit', code => resolve(code));
+    });
+}
+
 async function findPython(context: vscode.ExtensionContext, backendDir: string): Promise<string | undefined> {
     for (const p of new Set(pythonCandidates(context, backendDir))) {
-        try {
-            await exec(p, ['-c', `import sys; sys.version_info >= (3, 10) or sys.exit(1); ${REQUIRED_MODULES}`],
-                { cwd: backendDir, timeout: 10000 });
-            return p;
-        } catch { /* try the next interpreter */ }
+        if (await probe(p, ['-c', `import sys; sys.version_info >= (3, 10) or sys.exit(1); ${REQUIRED_MODULES}`],
+            10000, backendDir) === 0) { return p; }
     }
     return undefined;
 }
@@ -135,10 +139,10 @@ async function findBasePython(): Promise<string[] | undefined> {
         ? [['py', '-3'], ['python'], ['python3']]
         : [['python3.12'], ['python3.11'], ['python3.10'], ['python3'], ['python']];
     for (const [cmd, ...args] of candidates) {
-        try {
-            await exec(cmd, [...args, '-c', 'import sys, venv; assert sys.version_info >= (3, 10)'], { timeout: 5000 });
+        if (await probe(cmd, [...args, '-c',
+            'import sys, venv; sys.exit(0 if sys.version_info >= (3, 10) else 1)'], 10000) === 0) {
             return [cmd, ...args];
-        } catch { /* try the next interpreter */ }
+        }
     }
     return undefined;
 }
@@ -253,6 +257,21 @@ async function startBackend(context: vscode.ExtensionContext, client: CodeLensCl
     }
 
     const port = String(config().get<number>('port', 8000));
+    // A backend that was just stopped may still be releasing the port
+    let busy = await client.portInUse();
+    for (let i = 0; i < 6 && busy; i++) {
+        await new Promise(r => setTimeout(r, 500));
+        if (await client.health()) { return; }
+        busy = await client.portInUse();
+    }
+    if (busy) {
+        output.appendLine(`Port ${port} is in use by another program.`);
+        const choice = await vscode.window.showErrorMessage(
+            `CodeLens: port ${port} is used by another program. Choose a free port in "codelens.port".`,
+            'Open Settings');
+        if (choice) { vscode.commands.executeCommand('workbench.action.openSettings', 'codelens.port'); }
+        return;
+    }
     output.appendLine(`Starting backend: ${python} -m uvicorn backend.main:app --port ${port} (in ${backendDir})`);
     const startedAt = Date.now();
     const child = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', port], {

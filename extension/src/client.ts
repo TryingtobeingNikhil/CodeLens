@@ -32,11 +32,22 @@ export class CodeLensClient {
     async health(timeoutMs = 1500): Promise<HealthResponse | undefined> {
         try {
             const health = await this.request<HealthResponse>('/health', {}, timeoutMs);
+            // Another program on the same port may also answer /health.
             return health?.service === 'codelens' || (typeof health?.db === 'boolean' &&
                 typeof health.ollama === 'boolean' && typeof health.embed_model === 'string' &&
                 typeof health.vector_backend === 'string') ? health : undefined;
         } catch {
             return undefined;
+        }
+    }
+
+    /** True when something (not necessarily CodeLens) answers HTTP on the port. */
+    async portInUse(timeoutMs = 1500): Promise<boolean> {
+        try {
+            await fetch(this.baseUrl() + '/', { signal: AbortSignal.timeout(timeoutMs) });
+            return true;
+        } catch {
+            return false;
         }
     }
 

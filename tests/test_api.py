@@ -59,3 +59,15 @@ def test_index_reserves_job_before_worker_runs(client, repo, monkeypatch):
         events = [json.loads(line[6:]) for line in first.result(timeout=5).iter_lines() if line.startswith("data: ")]
     assert events[-1] == {"type": "failed", "message": "indexing stopped"}
     assert not client.get("/status", params={"repo_path": repo}).json()["indexing"]
+
+
+def test_repo_registry_survives_a_failed_write(client, repo, tmp_path, monkeypatch):
+    main.save_repo(repo)
+
+    def crash(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(main.json, "dump", crash)
+        main.save_repo(str(tmp_path))
+    assert repo in main.load_repos()
